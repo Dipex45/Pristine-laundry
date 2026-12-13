@@ -1,0 +1,905 @@
+// Pristine Laundry database (PostgreSQL via Prisma).
+// Rules from the spec, enforced here:
+//  - Money is stored as whole kobo (Int), never floating point.
+//  - Every order belongs to a customer and a branch, and has one or more items.
+//  - Order items keep a snapshot of the price at booking time.
+//  - Payments, refunds and webhook events are their own records.
+//  - order_status_history and audit_logs are append-only (a database trigger blocks
+//    UPDATE and DELETE; see migrations/*_append_only).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Enums ──────────────────────────────────────────────────────────────────
+
+enum Role {
+  owner
+  branch_manager
+  receptionist
+  laundry_operator
+  pickup_rider
+  delivery_rider
+  accountant
+  customer
+  corporate_customer
+}
+
+enum PricingMethod {
+  per_kg
+  per_garment
+  per_item
+  fixed
+}
+
+enum Fulfilment {
+  dropoff
+  pickup_delivery
+  pickup_only
+}
+
+enum OrderStatus {
+  booking_submitted
+  awaiting_admin_review
+  rejected
+  confirmed
+  awaiting_handover
+  received
+  inspection
+  awaiting_customer_approval
+  quotation_declined
+  awaiting_payment
+  payment_failed
+  payment_confirmed
+  processing
+  quality_inspection
+  packaging
+  ready
+  out_for_delivery
+  awaiting_customer_collection
+  delivered
+  collected
+  completed
+  cancelled
+  refund_pending
+  refund_completed
+}
+
+enum PaymentStatus {
+  unpaid
+  partially_paid
+  paid
+  refunded
+}
+
+enum ApprovalDecision {
+  auto_accepted
+  review
+  rejected
+}
+
+enum PaymentMethod {
+  paystack
+  bank_transfer
+  cash
+}
+
+enum TransactionStatus {
+  pending
+  succeeded
+  failed
+}
+
+enum QuotationKind {
+  estimate
+  final
+}
+
+enum QuotationStatus {
+  draft
+  sent
+  approved
+  declined
+}
+
+enum ScheduleStatus {
+  scheduled
+  assigned
+  in_progress
+  done
+  cancelled
+}
+
+enum AssignmentKind {
+  pickup
+  delivery
+  processing
+}
+
+enum RefundStatus {
+  requested
+  approved
+  rejected
+  paid
+}
+
+enum PromotionType {
+  percent
+  fixed
+}
+
+enum NotificationChannel {
+  in_app
+  email
+  whatsapp
+  sms
+}
+
+enum TicketStatus {
+  open
+  in_progress
+  resolved
+  closed
+}
+
+enum SubscriptionStatus {
+  active
+  past_due
+  cancelled
+  expired
+}
+
+enum ReferralStatus {
+  pending
+  qualified
+  rewarded
+  rejected
+}
+
+// ─── Authentication ────────────────────────────────────────────────────────
+
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  email        String   @unique
+  phone        String?
+  passwordHash String
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  roles           UserRole[]
+  sessions        Session[]
+  customerProfile CustomerProfile?
+  staffProfile    StaffProfile?
+  addresses       Address[]
+  orders          Order[]             @relation("CustomerOrders")
+  assignments     StaffAssignment[]   @relation("AssignedTo")
+  assignedByMe    StaffAssignment[]   @relation("AssignedBy")
+  statusChanges   OrderStatusHistory[]
+  notifications   Notification[]
+  tickets         SupportTicket[]
+  reviews         Review[]
+  corporateLinks  CorporateMember[]
+  subscriptions   Subscription[]
+  loyaltyAccount  LoyaltyAccount?
+  referralsMade   Referral[]          @relation("Referrer")
+  referredBy      Referral?           @relation("Referred")
+  redemptions     PromotionRedemption[]
+  riderLocations  RiderLocation[]
+  pickupJobs      PickupSchedule[]    @relation("PickupScheduleRider")
+  deliveryJobs    DeliverySchedule[]  @relation("DeliveryScheduleRider")
+  pricesSet       ServicePrice[]
+  expenses        Expense[]
+
+  @@map("users")
+}
+
+/// Role per user, optionally limited to one branch (for branch managers and staff).
+model UserRole {
+  id       String  @id @default(cuid())
+  userId   String
+  role     Role
+  branchId String?
+  user     User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  branch   Branch? @relation(fields: [branchId], references: [id])
+
+  @@unique([userId, role, branchId])
+  @@map("user_roles")
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  userId    String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  userAgent String?
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+// ─── Customers & staff ─────────────────────────────────────────────────────
+
+model CustomerProfile {
+  userId           String   @id
+  referralCode     String?  @unique
+  whatsappConsent  Boolean  @default(false)
+  marketingConsent Boolean  @default(false)
+  notes            String?
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("customer_profiles")
+}
+
+model Address {
+  id        String       @id @default(cuid())
+  userId    String
+  label     String       @default("Home")
+  line      String
+  landmark  String?
+  areaId    String?
+  lat       Float?
+  lng       Float?
+  isDefault Boolean      @default(false)
+  createdAt DateTime     @default(now())
+  user      User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  area      ServiceArea? @relation(fields: [areaId], references: [id])
+
+  @@index([userId])
+  @@map("addresses")
+}
+
+model StaffProfile {
+  userId   String    @id
+  branchId String?
+  title    String?
+  hiredAt  DateTime?
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  branch   Branch?   @relation(fields: [branchId], references: [id])
+
+  @@map("staff_profiles")
+}
+
+/// Every assignment records who assigned it (accountable user).
+model StaffAssignment {
+  id           String         @id @default(cuid())
+  orderId      String
+  userId       String
+  kind         AssignmentKind
+  status       ScheduleStatus @default(assigned)
+  assignedById String
+  createdAt    DateTime       @default(now())
+  order        Order          @relation(fields: [orderId], references: [id])
+  user         User           @relation("AssignedTo", fields: [userId], references: [id])
+  assignedBy   User           @relation("AssignedBy", fields: [assignedById], references: [id])
+
+  @@index([userId, status])
+  @@map("staff_assignments")
+}
+
+// ─── Branches ──────────────────────────────────────────────────────────────
+
+model Branch {
+  id        String   @id @default(cuid())
+  name      String
+  address   String
+  city      String
+  state     String
+  timezone  String   @default("Africa/Lagos")
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  areas     ServiceArea[]
+  slots     TimeSlot[]
+  orders    Order[]
+  prices    ServicePrice[]
+  staff     StaffProfile[]
+  roles     UserRole[]
+  expenses  Expense[]
+
+  @@map("branches")
+}
+
+model ServiceArea {
+  id        String    @id @default(cuid())
+  branchId  String
+  name      String
+  active    Boolean   @default(true)
+  sortOrder Int       @default(0)
+  branch    Branch    @relation(fields: [branchId], references: [id])
+  addresses Address[]
+  orders    Order[]
+
+  @@map("service_areas")
+}
+
+model TimeSlot {
+  id        String  @id @default(cuid())
+  branchId  String
+  label     String
+  start     String // "08:00"
+  end       String // "11:00"
+  active    Boolean @default(true)
+  sortOrder Int     @default(0)
+  branch    Branch  @relation(fields: [branchId], references: [id])
+  orders    Order[]
+
+  @@map("time_slots")
+}
+
+// ─── Services & prices ─────────────────────────────────────────────────────
+
+model ServiceCategory {
+  id        String    @id @default(cuid())
+  name      String    @unique
+  sortOrder Int       @default(0)
+  services  Service[]
+
+  @@map("service_categories")
+}
+
+model Service {
+  id               String        @id
+  slug             String        @unique
+  name             String
+  categoryId       String
+  summary          String
+  description      String
+  pricingMethod    PricingMethod
+  minQuantity      Decimal?      @db.Decimal(10, 3)
+  turnaroundHours  Int?
+  expressAvailable Boolean       @default(true)
+  active           Boolean       @default(true)
+  symbols          String[]
+  examples         String[]
+  sortOrder        Int           @default(0)
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+  category         ServiceCategory @relation(fields: [categoryId], references: [id])
+  prices           ServicePrice[]
+  orderItems       OrderItem[]
+
+  @@map("services")
+}
+
+/// Price history. The current price is the newest row for the branch (or the
+/// all-branch row when branchId is null). unitPriceKobo null means "price on request".
+model ServicePrice {
+  id            String   @id @default(cuid())
+  serviceId     String
+  branchId      String?
+  unitPriceKobo Int?
+  effectiveFrom DateTime @default(now())
+  createdById   String?
+  service       Service  @relation(fields: [serviceId], references: [id])
+  branch        Branch?  @relation(fields: [branchId], references: [id])
+  createdBy     User?    @relation(fields: [createdById], references: [id])
+
+  @@index([serviceId, branchId, effectiveFrom])
+  @@map("service_prices")
+}
+
+// ─── Orders ────────────────────────────────────────────────────────────────
+
+model Order {
+  id                 String           @id @default(cuid())
+  number             String           @unique
+  customerId         String
+  branchId           String
+  corporateAccountId String?
+  fulfilment         Fulfilment
+  express            Boolean          @default(false)
+  specialGarments    Boolean          @default(false)
+  instructions       String?
+  addressLine        String?
+  landmark           String?
+  areaId             String?
+  pickupDate         DateTime?        @db.Date
+  slotId             String?
+  status             OrderStatus
+  paymentStatus      PaymentStatus    @default(unpaid)
+  approvalDecision   ApprovalDecision
+  approvalReasons    String[]
+  /// Full estimate breakdown at booking time (all amounts in kobo).
+  estimate           Json
+  /// Final price after weighing (from the latest final quotation). What the customer pays.
+  quotedTotalKobo    Int?
+  idempotencyKey     String
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+
+  customer         User                 @relation("CustomerOrders", fields: [customerId], references: [id])
+  branch           Branch               @relation(fields: [branchId], references: [id])
+  corporateAccount CorporateAccount?    @relation(fields: [corporateAccountId], references: [id])
+  area             ServiceArea?         @relation(fields: [areaId], references: [id])
+  slot             TimeSlot?            @relation(fields: [slotId], references: [id])
+  items            OrderItem[]
+  garments         Garment[]
+  history          OrderStatusHistory[]
+  quotations       Quotation[]
+  pickupJob        PickupSchedule?
+  deliveryJob      DeliverySchedule?
+  assignments      StaffAssignment[]
+  payments         Payment[]
+  review           Review?
+  tickets          SupportTicket[]
+  redemptions      PromotionRedemption[]
+  loyalty          LoyaltyTransaction[]
+  riderLocations   RiderLocation[]
+
+  @@unique([customerId, idempotencyKey])
+  @@index([status])
+  @@index([branchId, createdAt])
+  @@index([pickupDate, slotId])
+  @@map("orders")
+}
+
+model OrderItem {
+  id            String        @id @default(cuid())
+  orderId       String
+  serviceId     String
+  serviceName   String
+  pricingMethod PricingMethod
+  quantity      Decimal       @db.Decimal(10, 3)
+  unitPriceKobo Int?
+  order         Order         @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  service       Service       @relation(fields: [serviceId], references: [id])
+
+  @@map("order_items")
+}
+
+model Garment {
+  id          String             @id @default(cuid())
+  orderId     String
+  description String
+  tagCode     String?
+  notes       String?
+  createdAt   DateTime           @default(now())
+  order       Order              @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  conditions  GarmentCondition[]
+
+  @@map("garments")
+}
+
+model GarmentCondition {
+  id           String   @id @default(cuid())
+  garmentId    String
+  kind         String // stain, tear, missing button, fading, ...
+  notes        String?
+  photoUrl     String?
+  recordedById String?
+  createdAt    DateTime @default(now())
+  garment      Garment  @relation(fields: [garmentId], references: [id], onDelete: Cascade)
+
+  @@map("garment_conditions")
+}
+
+/// Append-only. Every state change: previous, new, who, when, why.
+model OrderStatusHistory {
+  id         String       @id @default(cuid())
+  orderId    String
+  fromStatus OrderStatus?
+  toStatus   OrderStatus
+  byUserId   String?
+  byName     String
+  note       String?
+  at         DateTime     @default(now())
+  order      Order        @relation(fields: [orderId], references: [id])
+  byUser     User?        @relation(fields: [byUserId], references: [id])
+
+  @@index([orderId, at])
+  @@map("order_status_history")
+}
+
+model Quotation {
+  id          String          @id @default(cuid())
+  orderId     String
+  kind        QuotationKind
+  status      QuotationStatus @default(draft)
+  totalKobo   Int
+  reason      String?
+  createdById String?
+  createdAt   DateTime        @default(now())
+  decidedAt   DateTime?
+  order       Order           @relation(fields: [orderId], references: [id])
+  items       QuotationItem[]
+
+  @@map("quotations")
+}
+
+model QuotationItem {
+  id            String    @id @default(cuid())
+  quotationId   String
+  serviceId     String
+  description   String
+  quantity      Decimal   @db.Decimal(10, 3)
+  unitPriceKobo Int
+  totalKobo     Int
+  quotation     Quotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
+
+  @@map("quotation_items")
+}
+
+// ─── Logistics ─────────────────────────────────────────────────────────────
+
+model PickupSchedule {
+  id           String         @id @default(cuid())
+  orderId      String         @unique
+  date         DateTime       @db.Date
+  slotId       String?
+  riderId      String?
+  /// Who gave the job to the rider (accountable person).
+  assignedById String?
+  status       ScheduleStatus @default(scheduled)
+  acceptedAt   DateTime?
+  /// Set when the rider starts the trip. Location is only shared while a trip is going on.
+  startedAt    DateTime?
+  completedAt  DateTime?
+  note         String?
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+  order        Order          @relation(fields: [orderId], references: [id])
+  rider        User?          @relation("PickupScheduleRider", fields: [riderId], references: [id])
+
+  @@index([date, status])
+  @@index([riderId, status])
+  @@map("pickup_schedules")
+}
+
+model DeliverySchedule {
+  id           String         @id @default(cuid())
+  orderId      String         @unique
+  date         DateTime       @db.Date
+  slotId       String?
+  riderId      String?
+  /// Who gave the job to the rider (accountable person).
+  assignedById String?
+  status       ScheduleStatus @default(scheduled)
+  acceptedAt   DateTime?
+  /// Set when the rider starts the trip. Location is only shared while a trip is going on.
+  startedAt    DateTime?
+  completedAt  DateTime?
+  note         String?
+  proofPhotoUrl String?
+  /// Name of the person who received the clothes.
+  receivedBy   String?
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+  order        Order          @relation(fields: [orderId], references: [id])
+  rider        User?          @relation("DeliveryScheduleRider", fields: [riderId], references: [id])
+
+  @@index([date, status])
+  @@index([riderId, status])
+  @@map("delivery_schedules")
+}
+
+/// Only written while a rider has an active, accepted job for this order.
+model RiderLocation {
+  id      String   @id @default(cuid())
+  riderId String
+  orderId String
+  lat     Float
+  lng     Float
+  at      DateTime @default(now())
+  rider   User     @relation(fields: [riderId], references: [id])
+  order   Order    @relation(fields: [orderId], references: [id])
+
+  @@index([orderId, at])
+  @@map("rider_locations")
+}
+
+// ─── Payments ──────────────────────────────────────────────────────────────
+
+model Payment {
+  id           String            @id @default(cuid())
+  orderId      String
+  method       PaymentMethod
+  amountKobo   Int
+  status       TransactionStatus @default(pending)
+  reference    String            @unique
+  verifiedById String?
+  verifiedAt   DateTime?
+  /// Who recorded it (cash at the counter, a bank transfer the customer told us about).
+  recordedById String?
+  /// What the customer gave us to find a bank transfer (sender name or reference).
+  customerReference String?
+  note         String?
+  createdAt    DateTime          @default(now())
+  order        Order             @relation(fields: [orderId], references: [id])
+  attempts     PaymentAttempt[]
+  refunds      Refund[]
+
+  @@index([orderId])
+  @@index([status, method])
+  @@map("payments")
+}
+
+model PaymentAttempt {
+  id        String            @id @default(cuid())
+  paymentId String
+  status    TransactionStatus
+  provider  String
+  raw       Json?
+  createdAt DateTime          @default(now())
+  payment   Payment           @relation(fields: [paymentId], references: [id])
+
+  @@map("payment_attempts")
+}
+
+/// Webhook idempotency: each provider event is processed once.
+model WebhookEvent {
+  id          String   @id @default(cuid())
+  provider    String
+  eventId     String
+  receivedAt  DateTime @default(now())
+  processedAt DateTime?
+
+  @@unique([provider, eventId])
+  @@map("webhook_events")
+}
+
+model Refund {
+  id            String       @id @default(cuid())
+  paymentId     String
+  amountKobo    Int
+  reason        String
+  status        RefundStatus @default(requested)
+  requestedById String
+  approvedById  String?
+  createdAt     DateTime     @default(now())
+  decidedAt     DateTime?
+  payment       Payment      @relation(fields: [paymentId], references: [id])
+
+  @@map("refunds")
+}
+
+// ─── Corporate ─────────────────────────────────────────────────────────────
+
+model CorporateAccount {
+  id              String             @id @default(cuid())
+  name            String
+  contactEmail    String?
+  contactPhone    String?
+  creditTermsDays Int?
+  active          Boolean            @default(true)
+  createdAt       DateTime           @default(now())
+  members         CorporateMember[]
+  orders          Order[]
+  invoices        CorporateInvoice[]
+
+  @@map("corporate_accounts")
+}
+
+model CorporateMember {
+  id        String           @id @default(cuid())
+  accountId String
+  userId    String
+  isAdmin   Boolean          @default(false)
+  account   CorporateAccount @relation(fields: [accountId], references: [id])
+  user      User             @relation(fields: [userId], references: [id])
+
+  @@unique([accountId, userId])
+  @@map("corporate_members")
+}
+
+model CorporateInvoice {
+  id          String           @id @default(cuid())
+  accountId   String
+  number      String           @unique
+  periodStart DateTime         @db.Date
+  periodEnd   DateTime         @db.Date
+  totalKobo   Int
+  status      String           @default("draft")
+  createdAt   DateTime         @default(now())
+  account     CorporateAccount @relation(fields: [accountId], references: [id])
+
+  @@map("corporate_invoices")
+}
+
+// ─── Growth ────────────────────────────────────────────────────────────────
+
+model SubscriptionPlan {
+  id               String         @id @default(cuid())
+  name             String
+  description      String?
+  priceKobo        Int?
+  allowanceKg      Decimal?       @db.Decimal(10, 3)
+  allowanceItems   Int?
+  priority         Boolean        @default(false)
+  active           Boolean        @default(true)
+  subscriptions    Subscription[]
+
+  @@map("subscription_plans")
+}
+
+model Subscription {
+  id               String             @id @default(cuid())
+  userId           String
+  planId           String
+  status           SubscriptionStatus @default(active)
+  currentPeriodEnd DateTime
+  createdAt        DateTime           @default(now())
+  user             User               @relation(fields: [userId], references: [id])
+  plan             SubscriptionPlan   @relation(fields: [planId], references: [id])
+
+  @@map("subscriptions")
+}
+
+model LoyaltyAccount {
+  userId       String               @id
+  balance      Int                  @default(0)
+  user         User                 @relation(fields: [userId], references: [id])
+  transactions LoyaltyTransaction[]
+
+  @@map("loyalty_accounts")
+}
+
+model LoyaltyTransaction {
+  id        String         @id @default(cuid())
+  accountId String
+  points    Int // positive = earned, negative = redeemed or reversed
+  reason    String
+  orderId   String?
+  createdAt DateTime       @default(now())
+  account   LoyaltyAccount @relation(fields: [accountId], references: [userId])
+  order     Order?         @relation(fields: [orderId], references: [id])
+
+  @@map("loyalty_transactions")
+}
+
+model Referral {
+  id         String         @id @default(cuid())
+  referrerId String
+  referredId String         @unique
+  status     ReferralStatus @default(pending)
+  rewardedAt DateTime?
+  createdAt  DateTime       @default(now())
+  referrer   User           @relation("Referrer", fields: [referrerId], references: [id])
+  referred   User           @relation("Referred", fields: [referredId], references: [id])
+
+  @@map("referrals")
+}
+
+model Promotion {
+  id                 String        @id @default(cuid())
+  code               String        @unique
+  type               PromotionType
+  /// Basis points for percent, kobo for fixed.
+  value              Int
+  minOrderKobo       Int?
+  maxDiscountKobo    Int?
+  startsAt           DateTime?
+  expiresAt          DateTime?
+  maxRedemptions     Int?
+  perCustomerLimit   Int?
+  firstOrderOnly     Boolean       @default(false)
+  eligibleServiceIds String[]
+  customerId         String?
+  active             Boolean       @default(true)
+  createdAt          DateTime      @default(now())
+  redemptions        PromotionRedemption[]
+
+  @@map("promotions")
+}
+
+model PromotionRedemption {
+  id           String    @id @default(cuid())
+  promotionId  String
+  userId       String
+  orderId      String
+  discountKobo Int
+  createdAt    DateTime  @default(now())
+  promotion    Promotion @relation(fields: [promotionId], references: [id])
+  user         User      @relation(fields: [userId], references: [id])
+  order        Order     @relation(fields: [orderId], references: [id])
+
+  @@unique([promotionId, orderId])
+  @@map("promotion_redemptions")
+}
+
+// ─── Communication ─────────────────────────────────────────────────────────
+
+model Notification {
+  id        String              @id @default(cuid())
+  userId    String
+  channel   NotificationChannel
+  title     String
+  body      String
+  /// Page in the app to open (e.g. /customer/orders/abc).
+  link      String?
+  orderId   String?
+  readAt    DateTime?
+  /// Set once the email copy has been sent (email outbox).
+  emailedAt DateTime?
+  createdAt DateTime            @default(now())
+  user      User                @relation(fields: [userId], references: [id])
+
+  @@index([userId, readAt])
+  @@index([emailedAt, createdAt])
+  @@map("notifications")
+}
+
+model SupportTicket {
+  id        String       @id @default(cuid())
+  userId    String
+  orderId   String?
+  subject   String
+  body      String
+  status    TicketStatus @default(open)
+  createdAt DateTime     @default(now())
+  user      User         @relation(fields: [userId], references: [id])
+  order     Order?       @relation(fields: [orderId], references: [id])
+
+  @@map("support_tickets")
+}
+
+// ─── Operations ────────────────────────────────────────────────────────────
+
+model Expense {
+  id          String   @id @default(cuid())
+  branchId    String
+  category    String
+  amountKobo  Int
+  note        String?
+  spentOn     DateTime @db.Date
+  createdById String
+  createdAt   DateTime @default(now())
+  branch      Branch   @relation(fields: [branchId], references: [id])
+  createdBy   User     @relation(fields: [createdById], references: [id])
+
+  @@map("expenses")
+}
+
+model Review {
+  id        String   @id @default(cuid())
+  orderId   String   @unique
+  userId    String
+  rating    Int
+  comment   String?
+  approved  Boolean  @default(false)
+  createdAt DateTime @default(now())
+  order     Order    @relation(fields: [orderId], references: [id])
+  user      User     @relation(fields: [userId], references: [id])
+
+  @@map("reviews")
+}
+
+/// Append-only record of important administrative changes.
+model AuditLog {
+  id       String   @id @default(cuid())
+  at       DateTime @default(now())
+  userId   String?
+  userName String
+  action   String
+  entity   String
+  entityId String?
+  detail   String?
+
+  @@index([at])
+  @@map("audit_logs")
+}
+
+/// Business settings as keyed JSON documents (contact, hours, pricing, rules).
+model BusinessSetting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+
+  @@map("business_settings")
+}
+
+/// Order number counter per year, incremented inside the booking transaction.
+model Counter {
+  key   String @id
+  value Int    @default(0)
+
+  @@map("counters")
+}

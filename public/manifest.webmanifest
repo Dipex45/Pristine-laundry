@@ -1,0 +1,10 @@
+{
+  "name": "Pristine Laundry",
+  "short_name": "Pristine",
+  "description": "Laundry pickup, washing, ironing and dry cleaning in Ile-Ife.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#248F87",
+  "icons": [{ "src": "/brand/pristine-logo.png", "sizes": "225x225", "type": "image/png", "purpose": "any" }]
+}
